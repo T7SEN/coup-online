@@ -337,6 +337,9 @@ catch real-device issues. Required:
 ## 7. First-week monitoring
 
 - [ ] Daily: Sentry issue triage. Anything new gets root-caused or filed.
+- [ ] Weekly: Sentry → User Feedback, filter `source:post-game`. Only quote
+      comments tagged `quote_ok:yes`, credited to the nickname sent with them
+      (`apps/web/components/post-game-feedback.tsx`).
 - [ ] Daily: Cloudflare Web Analytics — traffic shape, page views, top
       pages, referrers.
 - [ ] Weekly: free-tier usage check (Worker requests, D1 reads/writes, R2

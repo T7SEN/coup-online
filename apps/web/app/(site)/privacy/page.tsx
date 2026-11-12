@@ -23,7 +23,7 @@ export const metadata: Metadata = pageMetadata({
 });
 
 // Bump whenever the notice changes.
-const UPDATED = "19 May 2026";
+const UPDATED = "12 November 2026";
 
 // One section — a Cinzel heading, an ornamental rule, content; revealed on
 // scroll.
@@ -109,6 +109,11 @@ export default function PrivacyPage() {
               session — your IP address and browser type, used to keep your
               account secure.
             </Item>
+            <Item term="Feedback">
+              if you answer &ldquo;How was the game?&rdquo; after a match, your
+              rating and comment. Your nickname is attached only if you tick
+              the box allowing your comment to be quoted on the site.
+            </Item>
           </ul>
         </Section>
 
@@ -146,8 +151,8 @@ export default function PrivacyPage() {
             </Item>
             <Item term="Vercel">hosts the website.</Item>
             <Item term="Sentry">
-              error monitoring, configured so it does not receive your IP
-              address or personal details.
+              error monitoring and post-game feedback, configured so it does
+              not receive your IP address or email.
             </Item>
           </ul>
         </Section>

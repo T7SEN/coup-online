@@ -21,6 +21,7 @@ import {
   NO_REDUCED_MOTION,
 } from '@/components/motion'
 import { PlayerHand } from '@/components/player-hand'
+import { PostGameFeedback } from '@/components/post-game-feedback'
 import { SeatCard } from '@/components/seat-card'
 import { TimerRing } from '@/components/timer-ring'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -1175,6 +1176,14 @@ function OverPanel({ winnerPlayerId, view }: { winnerPlayerId: string; view: Pla
           <Button asChild size="lg" className="w-full">
             <Link href="/">Play again</Link>
           </Button>
+
+          {/* One-tap feedback → Sentry User Feedback (source: post-game).
+              Nickname is only attached if the player ticks "you may quote
+              me". See components/post-game-feedback.tsx. */}
+          <PostGameFeedback
+            matchId={view.matchId}
+            nickname={view.seats.find((s) => s.isMe)?.displayName ?? null}
+          />
         </CardContent>
       </Card>
     </div>
