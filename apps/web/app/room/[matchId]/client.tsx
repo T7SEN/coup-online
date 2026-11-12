@@ -188,6 +188,7 @@ export function RoomClient({
           4002: 'This match is full',
           4003: 'Match already in progress',
           4004: 'You were kicked by the host',
+          4005: 'This match was closed. No result was recorded.',
         }
         setError(labelByCode[code] ?? `Connection closed (code ${code})`)
       },

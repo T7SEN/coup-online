@@ -5,6 +5,7 @@ import { applyChallenge, applyChallengeWindowTimeout } from '../src/challenges'
 import {
   applyAssassinate,
   applyInfluencePick,
+  applyInfluenceTimeout,
   IllegalActionError,
 } from '../src/actions'
 import { DECK } from '../src/deck'
@@ -313,5 +314,53 @@ describe('Contessa block disproven challenge (double influence loss for target)'
     applyInfluencePick(state, 'p1', 1)
     expect(state.seats[1].isAlive).toBe(false) // eliminated
     expect(state.seats[1].influence.every((i) => i.status === 'revealed')).toBe(true)
+  })
+})
+
+// Regression — Sentry COUP-ONLINE-GAME-SERVER-5. A one-card target who bluffs
+// Contessa and is caught is queued twice; the first loss eliminates them, so
+// the second must be dropped instead of parking the match in INFLUENCE_LOSS.
+describe('Contessa block disproven challenge — target on their last card', () => {
+  function setupLastCardBluff(): GameState {
+    const state = setupAssassinate(true, false)
+    state.seats[1].influence[1] = { status: 'revealed', kind: 'Duke' }
+    applyAssassinate(state, 'p0', 'p1')
+    applyChallengeWindowTimeout(state)
+    applyBlock(state, 'p1', 'Contessa') // bluff
+    applyChallenge(state, 'p0') // caught → queue [p1, p1]
+    return state
+  }
+
+  it('a manual pick eliminates the target and the turn moves on', () => {
+    const state = setupLastCardBluff()
+    applyInfluencePick(state, 'p1', 0)
+    expect(state.seats[1].isAlive).toBe(false)
+    expect(state.influenceLossQueue).toStrictEqual([])
+    expect(state.phase).toBe('AWAITING_ACTION')
+    expect(state.turnIndex).toBe(2) // p1 is out, so p2 is next after p0
+  })
+
+  it('the INFLUENCE_LOSS timeout does the same', () => {
+    const state = setupLastCardBluff()
+    applyInfluenceTimeout(state, 'p1')
+    expect(state.seats[1].isAlive).toBe(false)
+    expect(state.influenceLossQueue).toStrictEqual([])
+    expect(state.phase).toBe('AWAITING_ACTION')
+  })
+
+  it('recovers a match already stuck with an eliminated player at the head', () => {
+    // The persisted shape of the production bug: p1 is out but still queued.
+    const state = setupAssassinate(true, false)
+    state.seats[1].influence = [
+      { status: 'revealed', kind: 'Ambassador' },
+      { status: 'revealed', kind: 'Duke' },
+    ]
+    state.seats[1].isAlive = false
+    state.seats[1].eliminationOrder = 1
+    state.phase = 'INFLUENCE_LOSS'
+    state.influenceLossQueue = ['p1']
+    expect(() => applyInfluenceTimeout(state, 'p1')).not.toThrow()
+    expect(state.influenceLossQueue).toStrictEqual([])
+    expect(state.phase).toBe('AWAITING_ACTION')
   })
 })

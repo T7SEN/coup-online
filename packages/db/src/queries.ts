@@ -1,4 +1,4 @@
-import { and, desc, eq, like, or, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, like, lt, or, sql } from 'drizzle-orm'
 import type { DrizzleD1Database } from 'drizzle-orm/d1'
 import { alias } from 'drizzle-orm/sqlite-core'
 import {
@@ -627,6 +627,39 @@ export async function getActiveMatches(db: Db, limit = 50) {
     .leftJoin(user, eq(user.id, matchActive.hostUserId))
     .orderBy(desc(matchActive.startedAt))
     .limit(limit)
+}
+
+// Bulk form of deregisterActiveMatch — one statement for the admin sweep.
+export async function deregisterActiveMatches(db: Db, matchIds: string[]) {
+  if (matchIds.length === 0) return
+  await db.delete(matchActive).where(inArray(matchActive.matchId, matchIds))
+}
+
+// Registry rows started before `before` — the admin "End stale games" sweep.
+// Oldest first so repeated batches make steady progress.
+export async function getStaleActiveMatchIds(
+  db: Db,
+  before: Date,
+  limit: number,
+): Promise<string[]> {
+  const rows = await db
+    .select({ matchId: matchActive.matchId })
+    .from(matchActive)
+    .where(lt(matchActive.startedAt, before))
+    .orderBy(matchActive.startedAt)
+    .limit(limit)
+  return rows.map((r) => r.matchId)
+}
+
+export async function countStaleActiveMatches(
+  db: Db,
+  before: Date,
+): Promise<number> {
+  const rows = await db
+    .select({ n: sql<number>`count(*)` })
+    .from(matchActive)
+    .where(lt(matchActive.startedAt, before))
+  return Number(rows[0]?.n ?? 0)
 }
 
 // ----------------------------------------------------------------------------

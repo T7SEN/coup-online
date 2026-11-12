@@ -116,6 +116,13 @@ const AUDIT_PAGE_SIZE = 25
 // Long enough for a deliberate confirm, short enough that a forgotten armed
 // state can't be triggered by an accidental click minutes later.
 const REARM_TIMEOUT_MS = 4_000
+// A normal match runs ~5–15 minutes; anything live for longer than this is
+// flagged stale and swept by "End stale games". Must match the default
+// olderThanMinutes on /api/admin/matches/end-stale.
+const STALE_AFTER_MINUTES = 60
+// Live games shown before "Show all" — keeps the page usable when a sweep
+// is needed.
+const LIVE_PREVIEW_COUNT = 8
 
 function isoDate(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10)
@@ -142,6 +149,7 @@ const ACTION_LABEL: Record<string, string> = {
   clear_identity: 'Cleared identity',
   delete_user: 'Deleted user',
   force_end_match: 'Force-ended match',
+  force_end_stale: 'Ended stale games',
   set_maintenance: 'Set maintenance',
 }
 
@@ -154,6 +162,7 @@ const ACTION_TONE: Record<string, string> = {
   ban_user: 'border-destructive/55 bg-destructive/10 text-destructive',
   delete_user: 'border-destructive/55 bg-destructive/10 text-destructive',
   force_end_match: 'border-destructive/55 bg-destructive/10 text-destructive',
+  force_end_stale: 'border-destructive/55 bg-destructive/10 text-destructive',
   // Soft-reversible actions in neutral.
   unban_user: 'border-border bg-muted text-muted-foreground',
   clear_identity: 'border-border bg-muted text-muted-foreground',
@@ -166,6 +175,11 @@ function formatBytes(n: number): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+// Live for longer than STALE_AFTER_MINUTES — almost certainly stuck.
+function isStale(startedAt: number): boolean {
+  return Date.now() - startedAt > STALE_AFTER_MINUTES * 60_000
 }
 
 // "5m ago" / "2h ago" / "3d ago" — used in the live-games panel.
@@ -214,6 +228,8 @@ export function AdminConsole({
   const [activeMatches, setActiveMatches] = useState<ActiveMatch[] | null>(null)
   const [activeMatchesLoading, setActiveMatchesLoading] = useState(true)
   const [forceEndingMatchId, setForceEndingMatchId] = useState<string | null>(null)
+  const [endingStale, setEndingStale] = useState(false)
+  const [showAllMatches, setShowAllMatches] = useState(false)
   // Quota — D1 + R2 stats. Null until first fetch resolves.
   const [quota, setQuota] = useState<QuotaStats | null>(null)
   const [quotaLoading, setQuotaLoading] = useState(true)
@@ -593,7 +609,7 @@ export function AdminConsole({
     async (matchId: string) => {
       if (
         !window.confirm(
-          `Force-end match ${matchId.slice(0, 8)}…? Connected clients get a "room closed by admin" disconnect.`,
+          `Force-end match ${matchId}? Players are disconnected and no result or rating is recorded.`,
         )
       ) return
       setForceEndingMatchId(matchId)
@@ -618,6 +634,48 @@ export function AdminConsole({
       }
     },
     [loadActiveMatches, loadAudit],
+  )
+
+  // End every live game older than STALE_AFTER_MINUTES. The Worker works in
+  // batches of 10 (free-tier subrequest limit), so repeat until nothing is
+  // left — or a batch ends nothing, or 20 rounds pass (runaway guard).
+  const endStaleMatches = useCallback(
+    async (count: number) => {
+      if (
+        !window.confirm(
+          `End ${count} game${count === 1 ? '' : 's'} running for over ${STALE_AFTER_MINUTES} minutes? No results or ratings are recorded.`,
+        )
+      ) return
+      setEndingStale(true)
+      let total = 0
+      try {
+        for (let round = 0; round < 20; round++) {
+          const res = await fetch('/api/admin/matches/end-stale', {
+            method: 'POST',
+            cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ olderThanMinutes: STALE_AFTER_MINUTES }),
+          })
+          if (!res.ok) throw new Error(`end_stale_${res.status}`)
+          const json = (await res.json()) as { ended: number; remaining: number }
+          total += json.ended
+          if (json.remaining === 0 || json.ended === 0) break
+        }
+        toast.success(`Ended ${total} stale game${total === 1 ? '' : 's'}.`)
+      } catch {
+        toast.error(
+          total > 0
+            ? `Ended ${total}, then the sweep failed. Try again.`
+            : "Couldn't end stale games.",
+        )
+      } finally {
+        setEndingStale(false)
+        void loadActiveMatches()
+        void loadQuota()
+        void loadAudit(0, true)
+      }
+    },
+    [loadActiveMatches, loadQuota, loadAudit],
   )
 
   // Maintenance toggle. Single call updates both `enabled` and `message`
@@ -708,6 +766,9 @@ export function AdminConsole({
     },
     [refreshStats, loadAudit],
   )
+
+  const staleCount =
+    activeMatches?.filter((m) => isStale(m.startedAt)).length ?? 0
 
   return (
     <div className="flex flex-col gap-8">
@@ -823,7 +884,7 @@ export function AdminConsole({
           )}
         </div>
         <p className="text-sm text-muted-foreground">
-          When ON, signed-in visitors see a banner across every page, and the
+          When ON, every visitor sees a banner across every page, and the
           ws-token endpoint refuses new game connections for everyone except
           you. Existing games keep running until they end naturally — use{' '}
           <span className="font-medium text-foreground">Live games → End</span>{' '}
@@ -903,23 +964,39 @@ export function AdminConsole({
               </span>
             )}
           </h2>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => void loadActiveMatches()}
-            disabled={activeMatchesLoading}
-            className="text-muted-foreground hover:text-foreground"
-            aria-label="Refresh live games"
-          >
-            <RefreshCw
-              className={cn(
-                'size-3.5',
-                activeMatchesLoading && 'animate-spin',
-              )}
-              aria-hidden
-            />
-          </Button>
+          <div className="flex items-center gap-1">
+            {staleCount > 0 && (
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                disabled={endingStale}
+                onClick={() => void endStaleMatches(staleCount)}
+              >
+                {endingStale && (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                )}
+                End {staleCount} stale
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => void loadActiveMatches()}
+              disabled={activeMatchesLoading}
+              className="text-muted-foreground hover:text-foreground"
+              aria-label="Refresh live games"
+            >
+              <RefreshCw
+                className={cn(
+                  'size-3.5',
+                  activeMatchesLoading && 'animate-spin',
+                )}
+                aria-hidden
+              />
+            </Button>
+          </div>
         </div>
         {activeMatches === null ? (
           <p className="rounded-md border border-dashed border-gold/25 bg-card/40 px-4 py-6 text-center text-sm text-muted-foreground">
@@ -930,44 +1007,70 @@ export function AdminConsole({
             No live games right now.
           </p>
         ) : (
-          <ol className="flex flex-col gap-2">
-            {activeMatches.map((m) => {
-              const isEnding = forceEndingMatchId === m.matchId
-              return (
-                <li
-                  key={m.matchId}
-                  className="flex items-center gap-3 rounded-md border border-border bg-card px-3 py-3 sm:gap-4 sm:px-4"
-                >
-                  <div className="flex min-w-0 flex-1 flex-col">
-                    <p
-                      dir="auto"
-                      className="truncate font-medium tabular-nums"
-                    >
-                      {m.matchId.slice(0, 8)}…
-                    </p>
-                    <p className="truncate text-xs text-muted-foreground">
-                      {m.seatCount} seats · hosted by {m.hostDisplayName} ·
-                      started {relativeAge(m.startedAt)}
-                    </p>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="destructive"
-                    disabled={isEnding}
-                    onClick={() => void forceEndMatch(m.matchId)}
-                    className="shrink-0"
-                  >
-                    {isEnding ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      'End'
+          <>
+            <ol className="flex flex-col gap-2">
+              {(showAllMatches
+                ? activeMatches
+                : activeMatches.slice(0, LIVE_PREVIEW_COUNT)
+              ).map((m) => {
+                const isEnding = forceEndingMatchId === m.matchId
+                const stale = isStale(m.startedAt)
+                return (
+                  <li
+                    key={m.matchId}
+                    className={cn(
+                      'flex items-center gap-3 rounded-md border bg-card px-3 py-2.5 sm:gap-4 sm:px-4',
+                      stale ? 'border-destructive/30' : 'border-border',
                     )}
-                  </Button>
-                </li>
-              )
-            })}
-          </ol>
+                  >
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <p className="flex items-center gap-2 font-medium">
+                        <span dir="auto" className="truncate font-mono text-sm">
+                          {m.matchId}
+                        </span>
+                        {stale && (
+                          <span className="shrink-0 rounded-full border border-destructive/55 bg-destructive/10 px-1.5 py-0.5 text-[0.6rem] font-medium tracking-widest text-destructive uppercase">
+                            Stale
+                          </span>
+                        )}
+                      </p>
+                      <p className="truncate text-xs text-muted-foreground">
+                        {m.seatCount} seats · hosted by {m.hostDisplayName} ·
+                        started {relativeAge(m.startedAt)}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="destructive"
+                      disabled={isEnding || endingStale}
+                      onClick={() => void forceEndMatch(m.matchId)}
+                      className="shrink-0"
+                    >
+                      {isEnding ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        'End'
+                      )}
+                    </Button>
+                  </li>
+                )
+              })}
+            </ol>
+            {activeMatches.length > LIVE_PREVIEW_COUNT && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setShowAllMatches((v) => !v)}
+                className="self-center text-muted-foreground"
+              >
+                {showAllMatches
+                  ? 'Show fewer'
+                  : `Show all ${activeMatches.length}`}
+              </Button>
+            )}
+          </>
         )}
       </section>
 

@@ -4,10 +4,13 @@ import { cors } from 'hono/cors'
 import {
   banUser,
   clearUserIdentity,
+  countStaleActiveMatches,
   countUserPasskeys,
   createDb,
   deleteUserAccount,
+  deregisterActiveMatches,
   getActiveMatches,
+  getStaleActiveMatchIds,
   getAdminAuditLog,
   getAdminStats,
   getDbCounts,
@@ -501,6 +504,45 @@ const VANITY_CODE_RE = /^[A-Z0-9]{4,10}$/
 const USER_ID_RE = /^[A-Za-z0-9-]{16,64}$/
 function isUserId(s: string): boolean {
   return USER_ID_RE.test(s)
+}
+
+// Match IDs are room codes chosen client-side (apps/web/lib/match-code.ts —
+// usually 6-char base32 like "TTTTTT", but any pasted string is accepted),
+// so isUserId's 16-char floor rejected every one of them. Bound the length
+// and reject control characters; idFromName and D1 parameters handle the
+// rest safely.
+function isMatchId(s: string): boolean {
+  if (s.length === 0 || s.length > 64) return false
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return false
+  }
+  return true
+}
+
+// Ask a GameRoom DO to close its match without a result (abandonMatch in
+// do-game-room.ts). Binding-only path — the DO trusts the header because
+// nothing public routes here; callers gate on checkAdmin first. Returns the
+// DO's JSON, or {} if the call failed (logged).
+async function forceEndMatchDo(
+  env: Env,
+  matchId: string,
+): Promise<{ ok?: boolean; note?: string }> {
+  const stub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(matchId))
+  try {
+    const res = await stub.fetch(
+      // URL is decorative — the DO matches on the header.
+      new Request('https://do.local/__admin/force-end', {
+        method: 'POST',
+        headers: { 'X-Internal-Action': 'force-end' },
+      }),
+    )
+    if (res.ok) return (await res.json()) as { ok?: boolean; note?: string }
+    logger.warn('force-end DO returned non-OK', { matchId, status: res.status })
+  } catch (err) {
+    logger.error('force-end DO call failed', err, { matchId })
+  }
+  return {}
 }
 
 const RESERVED_SLUGS = new Set([
@@ -1702,33 +1744,12 @@ app.post('/api/admin/matches/:matchId/end', async (c) => {
   const rate = await checkRateLimit(c.env, adminId, 'admin-write', 60, 60_000)
   if (!rate.ok) return rateLimitResponse(c, rate.retryAfterMs)
   const matchId = c.req.param('matchId')
-  // matchIds are crypto.randomUUID() per SKILL.md § 5 — same UUID-or-nanoid
-  // validator covers them.
-  if (!isUserId(matchId)) return c.json({ error: 'match_not_found' }, 404)
-  const id = c.env.GAME_ROOM.idFromName(matchId)
-  const stub = c.env.GAME_ROOM.get(id)
-  let stubResult: { ok?: boolean; note?: string } = {}
-  try {
-    const res = await stub.fetch(
-      // URL doesn't matter — DO matches on the header. Path is decorative
-      // so it lands clearly in any future log line.
-      new Request('https://do.local/__admin/force-end', {
-        method: 'POST',
-        headers: { 'X-Internal-Action': 'force-end' },
-      }),
-    )
-    if (res.ok) {
-      stubResult = (await res.json()) as { ok?: boolean; note?: string }
-    } else {
-      logger.warn('force-end DO returned non-OK', {
-        matchId,
-        status: res.status,
-      })
-    }
-  } catch (err) {
-    logger.error('force-end DO call failed', err, { matchId })
-  }
+  if (!isMatchId(matchId)) return c.json({ error: 'match_not_found' }, 404)
+  const stubResult = await forceEndMatchDo(c.env, matchId)
   const db = createDb(c.env.DB)
+  // The DO deregisters itself; repeat it here so a DO that failed to answer
+  // still drops off the Live games list. Idempotent.
+  await deregisterActiveMatches(db, [matchId])
   await insertAdminAudit(db, {
     adminUserId: adminId,
     action: 'force_end_match',
@@ -1738,6 +1759,43 @@ app.post('/api/admin/matches/:matchId/end', async (c) => {
     payload: JSON.stringify({ matchId, stubResult }),
   })
   return c.json({ matchId, ok: true })
+})
+
+// Bulk sweep for stuck matches: force-end every live game started more than
+// `olderThanMinutes` ago (default 60 — a normal match runs ~5–15 minutes).
+// STALE_BATCH per request keeps each call well under the Workers free-tier
+// subrequest limit; the admin UI repeats the call until `remaining` is 0.
+const STALE_BATCH = 10
+app.post('/api/admin/matches/end-stale', async (c) => {
+  const adminId = await checkAdmin(c)
+  if (!adminId) return c.json({ error: 'not_found' }, 404)
+  const rate = await checkRateLimit(c.env, adminId, 'admin-write', 60, 60_000)
+  if (!rate.ok) return rateLimitResponse(c, rate.retryAfterMs)
+  const body = (await c.req.json().catch(() => ({}))) as {
+    olderThanMinutes?: unknown
+  }
+  const requested = Number(body.olderThanMinutes)
+  // Floor of 10 minutes so a fat-fingered value can't end games in progress.
+  const olderThanMinutes = Number.isFinite(requested)
+    ? Math.min(10_080, Math.max(10, Math.floor(requested)))
+    : 60
+  const before = new Date(Date.now() - olderThanMinutes * 60_000)
+  const db = createDb(c.env.DB)
+  const ids = await getStaleActiveMatchIds(db, before, STALE_BATCH)
+  await Promise.all(ids.map((id) => forceEndMatchDo(c.env, id)))
+  // Same fallback as the single end: always clear the rows so each batch
+  // makes progress even if some DOs didn't answer.
+  await deregisterActiveMatches(db, ids)
+  const remaining = await countStaleActiveMatches(db, before)
+  if (ids.length > 0) {
+    await insertAdminAudit(db, {
+      adminUserId: adminId,
+      action: 'force_end_stale',
+      targetUserId: null,
+      payload: JSON.stringify({ olderThanMinutes, matchIds: ids }),
+    })
+  }
+  return c.json({ ended: ids.length, remaining })
 })
 
 // Free-tier quota strip. D1 row counts are cheap; R2 stats need an iterated

@@ -298,6 +298,15 @@ First message wins; subsequent ones bounce with `not_in_lobby`. Late joiners
 (after game-start) get `4002` close code (lobby full at 6) or `4003` (match
 in progress). Kicked players get `4004`.
 
+**Abandoned matches (`4005`, `CLOSE_ROOM_CLOSED`).** `abandonMatch()` closes a
+match with no result: admin force-end (`/api/admin/matches/:id/end`, the
+`end-stale` sweep) and the `alarm()` safety net, which abandons instead of
+freezing when forfeit/timeout game logic throws. It sets
+`lobbyPhase = 'GAME_OVER'` + `abandoned = true`, skips `persistMatchResult`
+(nothing is rated), and removes the `match_active` row. `4005` is
+non-retryable on the client, and a rejoin gets `4005` again rather than a
+`game-end` replay — an abandoned match has no winner.
+
 `lobby-update` broadcasts include `hostPlayerId`, `canStart: boolean`,
 `minPlayersToStart`, and `maxPlayers` so the client can render the host
 badge, host-gated Start / Kick buttons, and seat-availability text directly.

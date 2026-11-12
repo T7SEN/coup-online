@@ -617,16 +617,15 @@ describe('applyInfluenceTimeout', () => {
     }
   })
 
-  it('throws no_face_down_cards when the picker has no face-down cards', () => {
+  // Previously threw no_face_down_cards, which froze live matches (Sentry
+  // COUP-ONLINE-GAME-SERVER-5). An already-out picker is now skipped.
+  it('skips a picker with no face-down cards instead of throwing', () => {
     const state = mid()
     state.seats[1].influence[0] = { status: 'revealed', kind: 'Duke' }
     state.seats[1].influence[1] = { status: 'revealed', kind: 'Assassin' }
-    try {
-      applyInfluenceTimeout(state, 'p1')
-      throw new Error('expected throw')
-    } catch (e) {
-      expect((e as IllegalActionError).code).toBe('no_face_down_cards')
-    }
+    expect(() => applyInfluenceTimeout(state, 'p1')).not.toThrow()
+    expect(state.influenceLossQueue).toStrictEqual([])
+    expect(state.phase).not.toBe('INFLUENCE_LOSS')
   })
 })
 

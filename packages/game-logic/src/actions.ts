@@ -446,6 +446,31 @@ export function applyInfluencePick(
   }
   // Consume this entry.
   state.influenceLossQueue.shift()
+  return continueAfterInfluenceLoss(state)
+}
+
+// Remove queued losses for players with no face-down card left. One
+// interaction can queue the same player twice — Assassinate + a bluffed
+// Contessa block that gets challenged queues [target, target] (see
+// resolveBlockChallenge). If the first loss takes the target's last card,
+// the second is moot (SKILL.md § 4.7: an eliminated player has nothing left
+// to lose). Left in place it parks the match in INFLUENCE_LOSS waiting on a
+// player who cannot pick, and the timeout throws — the "stuck live games"
+// bug (Sentry COUP-ONLINE-GAME-SERVER-5). Mutates in place.
+function pruneLossQueue(state: GameState): void {
+  const q = state.influenceLossQueue
+  for (let i = q.length - 1; i >= 0; i--) {
+    const seat = state.seats.find((s) => s.playerId === q[i])
+    if (!seat || !seat.influence.some((inf) => inf.status === 'face-down')) {
+      q.splice(i, 1)
+    }
+  }
+}
+
+// Shared tail of an influence loss: drop moot entries, then either wait for
+// the next picker or move the turn on. SKILL.md § 4.7.
+function continueAfterInfluenceLoss(state: GameState): GameState {
+  pruneLossQueue(state)
   if (state.influenceLossQueue.length > 0) {
     return state
   }
@@ -492,10 +517,11 @@ export function applyInfluenceTimeout(
   const seat = getActor(state, pickerPlayerId)
   const leftmost = seat.influence.findIndex((inf) => inf.status === 'face-down')
   if (leftmost === -1) {
-    throw new IllegalActionError(
-      'no_face_down_cards',
-      `Player "${pickerPlayerId}" has no face-down cards to auto-pick`,
-    )
+    // The picker is already out — nothing to reveal. Skip their entry and
+    // move on rather than throwing (a throw here froze matches forever:
+    // Sentry COUP-ONLINE-GAME-SERVER-5). pruneLossQueue normally prevents
+    // this state; this branch also recovers matches persisted before it.
+    return continueAfterInfluenceLoss(state)
   }
   return applyInfluencePick(state, pickerPlayerId, leftmost)
 }

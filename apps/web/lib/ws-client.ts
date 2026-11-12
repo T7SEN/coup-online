@@ -20,8 +20,8 @@ export interface WsClientReconnect {
   readonly maxDelayMs?: number
   // Close codes that should NOT trigger a reconnect.
   // Default: [1000 (clean), 4001 (invalid token), 4002 (match full),
-  //           4003 (in progress), 4004 (kicked by host)]. SKILL.md § 5 —
-  // application close codes.
+  //           4003 (in progress), 4004 (kicked by host), 4005 (match closed
+  //           without a result)]. SKILL.md § 5 — application close codes.
   readonly nonRetryableCloseCodes?: ReadonlyArray<number>
 }
 
@@ -44,7 +44,7 @@ export interface WsClientOptions {
   readonly reconnect?: WsClientReconnect
 }
 
-const DEFAULT_NON_RETRYABLE: ReadonlyArray<number> = [1000, 4001, 4002, 4003, 4004]
+const DEFAULT_NON_RETRYABLE: ReadonlyArray<number> = [1000, 4001, 4002, 4003, 4004, 4005]
 const DEFAULT_MAX_ATTEMPTS = 8
 const DEFAULT_BASE_DELAY_MS = 500
 const DEFAULT_MAX_DELAY_MS = 5_000

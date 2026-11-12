@@ -57,8 +57,9 @@ const CLOSE_INVALID_TOKEN = 4001 // SKILL.md § 5
 const CLOSE_MATCH_FULL = 4002
 const CLOSE_MATCH_IN_PROGRESS = 4003
 const CLOSE_KICKED = 4004
-// Admin force-end. Clients show "this room was closed by an admin" and
-// don't auto-reconnect (the DO returns the same 4005 on rejoin).
+// Match closed without a result (admin force-end or the alarm safety net).
+// Non-retryable on the client (apps/web/lib/ws-client.ts); a rejoin gets
+// the same code.
 const CLOSE_ROOM_CLOSED = 4005
 
 interface LobbyEntry {
@@ -94,6 +95,10 @@ interface PersistedState {
   // SKILL.md § 3.5 — playerId → unix ms deadline after which they forfeit.
   // Populated on webSocketClose; cleared on reconnect and on forfeit.
   disconnects: Record<string, number>
+  // Set when the match was closed without a result (admin force-end, or the
+  // alarm safety net after a game-logic error). Reconnects get
+  // CLOSE_ROOM_CLOSED instead of a game-end replay — there is no winner.
+  abandoned?: boolean
 }
 
 // Ensure `state.hostPlayerId` is a current lobby entry. Promotes the oldest
@@ -294,7 +299,40 @@ export class GameRoom extends DurableObject<Env> {
     if (!state) return
     if (state.lobbyPhase !== 'IN_GAME' || !state.game) return
 
-    const now = Date.now()
+    // Safety net: a game-logic throw here used to leave the match frozen
+    // forever — state unsaved, alarm retries exhausted, players waiting on
+    // a timer that never fires (Sentry COUP-ONLINE-GAME-SERVER-5, 41 stuck
+    // matches). Now any throw from forfeit / timeout processing logs to
+    // Sentry and closes the match without a result. afterMutation stays
+    // outside the try so a transient storage error can't abandon a healthy
+    // game.
+    let mutated: boolean
+    try {
+      mutated = this.processDueTimers(state, state.game, Date.now())
+    } catch (err) {
+      logger.error('alarm game-logic failed; abandoning match', err, {
+        matchId: this.matchId,
+        phase: state.game.phase,
+      })
+      await this.abandonMatch(state, 'Match ended due to a server error')
+      return
+    }
+
+    if (mutated) {
+      await this.afterMutation(state)
+    } else {
+      // Spurious wakeup (alarm fired but nothing due). Reschedule.
+      await this.scheduleAlarm(state)
+    }
+  }
+
+  // Forfeits + phase timeouts due at `now`. Pure game-state work (no I/O) so
+  // alarm() can wrap it in one try. Returns whether anything changed.
+  private processDueTimers(
+    state: PersistedState,
+    game: GameState,
+    now: number,
+  ): boolean {
     let mutated = false
 
     // 1. Process expired forfeits. Apply in deterministic order (insertion
@@ -309,11 +347,11 @@ export class GameRoom extends DurableObject<Env> {
     // throws IllegalActionError("unknown_player"), the loop unwinds without
     // clearing the entry, and every subsequent alarm fires the same error.
     // The likely cause is a player who disconnected in the LOBBY phase
-    // before the game was dealt — they were never added to `state.game.seats`
+    // before the game was dealt — they were never added to `game.seats`
     // but their disconnects entry survived the LOBBY → IN_GAME transition.
     // The defensive `seats.has(pid)` check both prevents the perpetual
     // failure and reaps the orphan entry on the next alarm fire.
-    const seatedIds = new Set(state.game.seats.map((s) => s.playerId))
+    const seatedIds = new Set(game.seats.map((s) => s.playerId))
     for (const [pid, deadline] of Object.entries(state.disconnects)) {
       if (deadline > now) continue
       if (!seatedIds.has(pid)) {
@@ -328,7 +366,7 @@ export class GameRoom extends DurableObject<Env> {
         mutated = true
         continue
       }
-      forfeitPlayer(state.game, pid)
+      forfeitPlayer(game, pid)
       delete state.disconnects[pid]
       mutated = true
     }
@@ -336,32 +374,32 @@ export class GameRoom extends DurableObject<Env> {
     // 2. Process phase timeout — only if the timer wasn't paused (single-actor
     // disconnected). After forfeit processing the phase may have changed; we
     // re-check timerEndsAt against the post-forfeit state.
-    const picker = singleActorForPause(state.game)
+    const picker = singleActorForPause(game)
     const paused = picker != null && state.disconnects[picker] != null
     if (
       !paused &&
-      state.game.timerEndsAt != null &&
-      state.game.timerEndsAt <= now &&
-      TIMED_PHASES.has(state.game.phase)
+      game.timerEndsAt != null &&
+      game.timerEndsAt <= now &&
+      TIMED_PHASES.has(game.phase)
     ) {
-      switch (state.game.phase) {
+      switch (game.phase) {
         case 'CHALLENGE_WINDOW':
-          applyChallengeWindowTimeout(state.game)
+          applyChallengeWindowTimeout(game)
           break
         case 'BLOCK_WINDOW':
-          applyBlockWindowTimeout(state.game)
+          applyBlockWindowTimeout(game)
           break
         case 'BLOCK_CHALLENGE_WINDOW':
-          applyBlockChallengeWindowTimeout(state.game)
+          applyBlockChallengeWindowTimeout(game)
           break
         case 'INFLUENCE_LOSS': {
-          const head = state.game.influenceLossQueue[0]
-          if (head) applyInfluenceTimeout(state.game, head)
+          const head = game.influenceLossQueue[0]
+          if (head) applyInfluenceTimeout(game, head)
           break
         }
         case 'EXCHANGE_SELECTION':
-          if (state.game.exchangePool) {
-            applyExchangeTimeout(state.game, state.game.exchangePool.actorPlayerId)
+          if (game.exchangePool) {
+            applyExchangeTimeout(game, game.exchangePool.actorPlayerId)
           }
           break
         default:
@@ -369,13 +407,7 @@ export class GameRoom extends DurableObject<Env> {
       }
       mutated = true
     }
-
-    if (mutated) {
-      await this.afterMutation(state)
-    } else {
-      // Spurious wakeup (alarm fired but nothing due). Reschedule.
-      await this.scheduleAlarm(state)
-    }
+    return mutated
   }
 
   // ==========================================================================
@@ -437,6 +469,13 @@ export class GameRoom extends DurableObject<Env> {
       seat.isDisconnected = false
       delete state.disconnects[userId]
     } else if (state.lobbyPhase === 'GAME_OVER') {
+      // Closed without a result (abandonMatch) — there is no winner to
+      // replay. Without this, the replay below would crown the first
+      // still-alive seat.
+      if (state.abandoned) {
+        ws.close(CLOSE_ROOM_CLOSED, 'Match was closed')
+        return
+      }
       // Read-only post-game view. Seated players can reconnect to see the
       // final result; non-seated connections are rejected.
       const seat = state.game?.seats.find((s) => s.playerId === userId)
@@ -739,8 +778,25 @@ export class GameRoom extends DurableObject<Env> {
         { headers: { 'Content-Type': 'application/json' } },
       )
     }
+    await this.abandonMatch(state, 'Room closed by admin')
+    return new Response(
+      JSON.stringify({ ok: true, matchId: this.matchId }),
+      { headers: { 'Content-Type': 'application/json' } },
+    )
+  }
+
+  // Close a match without a result — admin force-end and the alarm safety
+  // net. GAME_OVER + `abandoned`, every socket closed with CLOSE_ROOM_CLOSED,
+  // registry row removed. No persistMatchResult: nothing is rated (SKILL.md
+  // § 3.6). Idempotent — a match that already ended normally keeps its
+  // result and is not marked abandoned.
+  private async abandonMatch(
+    state: PersistedState,
+    reason: string,
+  ): Promise<void> {
     if (state.lobbyPhase !== 'GAME_OVER') {
       state.lobbyPhase = 'GAME_OVER'
+      state.abandoned = true
       if (state.game) state.game.timerEndsAt = null
       if (state.endedAt == null) state.endedAt = Date.now()
       state.disconnects = {}
@@ -751,9 +807,9 @@ export class GameRoom extends DurableObject<Env> {
     // socket doesn't block the rest from closing.
     for (const ws of this.ctx.getWebSockets()) {
       try {
-        ws.close(CLOSE_ROOM_CLOSED, 'Room closed by admin')
+        ws.close(CLOSE_ROOM_CLOSED, reason)
       } catch (err) {
-        logger.warn('force-end ws close failed', {
+        logger.warn('abandon ws close failed', {
           matchId: this.matchId,
           err: err instanceof Error ? err.message : String(err),
         })
@@ -763,14 +819,10 @@ export class GameRoom extends DurableObject<Env> {
     try {
       await deregisterActiveMatch(createDb(this.env.DB), this.matchId)
     } catch (err) {
-      logger.error('deregisterActiveMatch failed in force-end', err, {
+      logger.error('deregisterActiveMatch failed in abandonMatch', err, {
         matchId: this.matchId,
       })
     }
-    return new Response(
-      JSON.stringify({ ok: true, matchId: this.matchId }),
-      { headers: { 'Content-Type': 'application/json' } },
-    )
   }
 
   private async scheduleAlarm(state: PersistedState): Promise<void> {

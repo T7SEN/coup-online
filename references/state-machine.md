@@ -153,6 +153,12 @@ court deck becomes `{ count }` only. SKILL.md § 3.1.
 - FIFO queue of `PlayerId`s pending INFLUENCE_LOSS.
 - Head is the current picker.
 - After `applyInfluencePick` resolves, head is shifted off.
+- Then entries for players with no face-down card left are pruned. One
+  interaction can queue a player twice (Assassinate + a bluffed Contessa block
+  that is challenged → `[target, target]`); if the first loss eliminates them,
+  the second is moot. Without the prune the match parked in INFLUENCE_LOSS on
+  a player who could not pick, and the timeout threw — freezing the match
+  (Sentry COUP-ONLINE-GAME-SERVER-5).
 - If queue still non-empty → stay in INFLUENCE_LOSS for next picker.
 - If queue empty AND `blockWindowPending` → transition to BLOCK_WINDOW.
 - If queue empty AND `exchangePool` set → transition to EXCHANGE_SELECTION.
@@ -229,7 +235,7 @@ include verbatim in `server-messages::error`:
 | `not_your_pick` | `applyInfluencePick`, `applyInfluenceTimeout` | Wrong player tried to pick |
 | `invalid_card_index` | `applyInfluencePick` | cardIndex out of range |
 | `card_already_revealed` | `applyInfluencePick` | Chose an already-revealed card |
-| `no_face_down_cards` | `applyInfluenceTimeout` | Picker has no face-down cards (inconsistent state) |
+| ~~`no_face_down_cards`~~ | — | Removed. `applyInfluenceTimeout` now skips a picker with no face-down cards instead of throwing (see `influenceLossQueue` above) |
 | `cannot_self_challenge` | `applyChallenge` | Claimant/blocker challenged their own claim |
 | `unchallengeable_action` | `resolveActionChallenge` | Action isn't a character claim (defensive) |
 | `no_pending_action` | Challenge / block handlers | Window has no pendingAction (inconsistent state) |
